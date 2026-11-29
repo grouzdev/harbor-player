@@ -9,6 +9,7 @@ import type {
   AlbumMergeContext,
   ArtistPage,
   ArtistFolder,
+  ArtistSort,
   BookmarkKind,
   CatalogBookmark,
   CatalogFilter,
@@ -366,11 +367,14 @@ export class Catalog {
         mtimeMs: number;
         missingTagFields: string | null;
         available: number;
+        needsFirstFileCreation: number;
       }
     | undefined {
     return this.db
       .prepare(
-        "SELECT id,size,mtimeMs,missingTagFields,available FROM tracks WHERE libraryId=? AND relativePath=?",
+        `SELECT id,size,mtimeMs,missingTagFields,available,
+                (firstScanAt IS NOT NULL AND firstFileCreatedAt IS NULL) needsFirstFileCreation
+         FROM tracks WHERE libraryId=? AND relativePath=?`,
       )
       .get(libraryId, relativePath) as
       | {
@@ -379,6 +383,7 @@ export class Catalog {
           mtimeMs: number;
           missingTagFields: string | null;
           available: number;
+          needsFirstFileCreation: number;
         }
       | undefined;
   }
@@ -1226,23 +1231,84 @@ export class Catalog {
       }),
     };
   }
-  artists(filter: CatalogFilter, offset = 0, limit = 200): ArtistPage {
+  artists(
+    filter: CatalogFilter,
+    offset = 0,
+    limit = 200,
+    sort: ArtistSort = "alphabetical",
+  ): ArtistPage {
     const { sql, args } = this.where(filter);
-    const group = `FROM tracks t JOIN libraries l ON l.id=t.libraryId LEFT JOIN track_album_artists a ON a.trackId=t.id WHERE ${sql} GROUP BY coalesce(a.artist,'')`;
-    const allItems = this.db
-      .prepare(
-        `SELECT coalesce(a.artist,'') name,count(DISTINCT t.albumKey) count ${group}`,
-      )
-      .all(...args) as { name: string; count: number }[];
-    allItems.sort((a, b) => compareArtistNames(a.name, b.name));
-    const { averageSize: averageGroupSize } = artistGroupStats(
-      allItems.map((item) => item.name),
-    );
+    const matchingTracks = `FROM tracks t JOIN libraries l ON l.id=t.libraryId
+      LEFT JOIN track_album_artists a ON a.trackId=t.id WHERE ${sql}`;
+    const byDate = sort === "recent";
+    // Filters decide which albums qualify, but don't change when they first
+    // appeared. A legacy track without a date makes that album's date unknown.
+    const query = byDate
+      ? `WITH artist_albums AS (
+           SELECT DISTINCT coalesce(a.artist,'') name,t.albumKey ${matchingTracks}
+         ), album_dates AS (
+           SELECT keys.albumKey,t.firstScanAt,
+                  CASE WHEN count(*)=count(t.firstIndexedAt)
+                       THEN min(t.firstIndexedAt) END addedAt
+           FROM (SELECT DISTINCT albumKey FROM artist_albums) keys
+           JOIN tracks t ON t.albumKey=keys.albumKey
+           GROUP BY keys.albumKey
+         ), album_order AS (
+           SELECT ad.*,
+                  date(ad.addedAt,'localtime') addedDay,
+                  CASE WHEN ad.addedAt IS NOT NULL
+                       THEN coalesce(ad.firstScanAt,ad.addedAt) END batchAt,
+                  CASE WHEN ad.addedAt IS NOT NULL THEN (
+                    SELECT min(t.firstFileCreatedAt) FROM tracks t
+                    WHERE t.albumKey=ad.albumKey AND t.firstScanAt=ad.firstScanAt
+                  ) END fileCreatedAt
+           FROM album_dates ad
+         ), ranked AS (
+           SELECT aa.name,ao.addedAt,ao.addedDay,ao.batchAt,ao.fileCreatedAt,
+                  count(*) OVER (PARTITION BY aa.name) count,
+                  row_number() OVER (
+                    PARTITION BY aa.name
+                    ORDER BY ao.addedDay DESC,ao.batchAt DESC,ao.fileCreatedAt DESC,ao.addedAt DESC
+                  ) position
+           FROM artist_albums aa JOIN album_order ao ON ao.albumKey=aa.albumKey
+         )
+         SELECT name,count,addedAt,addedDay,batchAt,fileCreatedAt FROM ranked WHERE position=1`
+      : `SELECT coalesce(a.artist,'') name,count(DISTINCT t.albumKey) count
+         ${matchingTracks} GROUP BY coalesce(a.artist,'')`;
+    const allItems = this.db.prepare(query).all(...args) as {
+      name: string;
+      count: number;
+      addedAt?: string | null;
+      addedDay?: string | null;
+      batchAt?: string | null;
+      fileCreatedAt?: string | null;
+    }[];
+    allItems.sort((a, b) => {
+      for (const field of [
+        "addedDay",
+        "batchAt",
+        "fileCreatedAt",
+        "addedAt",
+      ] as const) {
+        const left = a[field] ?? "";
+        const right = b[field] ?? "";
+        if (left !== right) return left > right ? -1 : 1;
+      }
+      return compareArtistNames(a.name, b.name);
+    });
     return {
-      items: allItems.slice(offset, offset + limit),
+      items: allItems
+        .slice(offset, offset + limit)
+        .map(({ name, count, addedAt }) =>
+          byDate
+            ? { name, count, latestAlbumAddedAt: addedAt ?? null }
+            : { name, count },
+        ),
       total: allItems.length,
       offset,
-      averageGroupSize,
+      averageGroupSize: byDate
+        ? undefined
+        : artistGroupStats(allItems.map((item) => item.name)).averageSize,
     };
   }
   quickSearch(query: string, limit = 6): QuickSearchResults {
@@ -1332,7 +1398,20 @@ export class Catalog {
       tracks: trackRows.map(fromRow),
     };
   }
-  upsert(track: Track, scanId: string | null = null): void {
+  recordFirstFileCreation(id: string, createdAt: string): void {
+    this.db
+      .prepare(
+        `UPDATE tracks SET firstFileCreatedAt=?
+       WHERE id=? AND firstScanAt IS NOT NULL AND firstFileCreatedAt IS NULL
+         AND firstIndexedAt>=?`,
+      )
+      .run(createdAt, id, createdAt);
+  }
+  upsert(
+    track: Track,
+    scanId: string | null = null,
+    firstScanAt: string | null = null,
+  ): void {
     this.db.transaction(() => {
       const previous = this.db
         .prepare("SELECT albumKey,firstIndexedAt FROM tracks WHERE id=?")
@@ -1356,8 +1435,8 @@ export class Catalog {
       }
       this.db
         .prepare(
-          `INSERT INTO tracks (id,libraryId,relativePath,title,artists,albumTitle,albumArtists,albumKey,genres,year,trackNumber,discNumber,duration,format,size,mtimeMs,coverId,available,scanId,firstIndexedAt,missingTagFields,musicBrainzRecordingId,musicBrainzReleaseId,musicBrainzReleaseGroupId)
-        VALUES (@id,@libraryId,@relativePath,@title,@artists,@albumTitle,@albumArtists,@albumKey,@genres,@year,@trackNumber,@discNumber,@duration,@format,@size,@mtimeMs,@coverId,@available,@scanId,@firstIndexedAt,@missingTagFields,@musicBrainzRecordingId,@musicBrainzReleaseId,@musicBrainzReleaseGroupId)
+          `INSERT INTO tracks (id,libraryId,relativePath,title,artists,albumTitle,albumArtists,albumKey,genres,year,trackNumber,discNumber,duration,format,size,mtimeMs,coverId,available,scanId,firstIndexedAt,firstScanAt,missingTagFields,musicBrainzRecordingId,musicBrainzReleaseId,musicBrainzReleaseGroupId)
+        VALUES (@id,@libraryId,@relativePath,@title,@artists,@albumTitle,@albumArtists,@albumKey,@genres,@year,@trackNumber,@discNumber,@duration,@format,@size,@mtimeMs,@coverId,@available,@scanId,@firstIndexedAt,@firstScanAt,@missingTagFields,@musicBrainzRecordingId,@musicBrainzReleaseId,@musicBrainzReleaseGroupId)
         ON CONFLICT(id) DO UPDATE SET libraryId=excluded.libraryId, relativePath=excluded.relativePath, title=excluded.title,artists=excluded.artists,albumTitle=excluded.albumTitle,albumArtists=excluded.albumArtists,albumKey=excluded.albumKey,genres=excluded.genres,year=excluded.year,trackNumber=excluded.trackNumber,discNumber=excluded.discNumber,duration=excluded.duration,format=excluded.format,size=excluded.size,mtimeMs=excluded.mtimeMs,coverId=excluded.coverId,available=excluded.available,scanId=excluded.scanId,missingTagFields=excluded.missingTagFields,musicBrainzRecordingId=excluded.musicBrainzRecordingId,musicBrainzReleaseId=excluded.musicBrainzReleaseId,musicBrainzReleaseGroupId=excluded.musicBrainzReleaseGroupId`,
         )
         .run({
@@ -1371,6 +1450,7 @@ export class Catalog {
           musicBrainzReleaseGroupId: track.musicBrainzReleaseGroupId || null,
           available: Number(track.available),
           scanId,
+          firstScanAt,
           firstIndexedAt: previous
             ? previous.firstIndexedAt
             : new Date().toISOString(),

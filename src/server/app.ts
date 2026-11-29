@@ -8,6 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import {
+  artistSortSchema,
   emptyFilter,
   filterSchema,
   perTrackTagPatchSchema,
@@ -56,6 +57,9 @@ const pageSchema = z.object({
   offset: z.coerce.number().int().min(0).max(100000).default(0),
   limit: z.coerce.number().int().min(1).max(500).default(200),
   filter: z.string().max(100000).default("{}"),
+});
+const artistPageQuerySchema = pageSchema.extend({
+  sort: artistSortSchema.default("alphabetical"),
 });
 const quickSearchSchema = z.object({
   query: z.string().trim().min(1).max(300),
@@ -225,6 +229,7 @@ async function configureApp(
     return JSON.stringify(contract.parse(JSON.parse(payload)));
   });
   app.get("/api/session", async (_request, reply) => {
+    if (options.dev) reply.header("x-harbor-dev-server", "1");
     reply.setCookie("harbor_player_session", session, {
       path: "/",
       httpOnly: true,
@@ -447,11 +452,12 @@ async function configureApp(
     );
   });
   app.get("/api/artists", async (request) => {
-    const q = pageSchema.parse(request.query);
+    const q = artistPageQuerySchema.parse(request.query);
     return service.catalog.artists(
       filterSchema.parse(JSON.parse(q.filter)),
       q.offset,
       q.limit,
+      q.sort,
     );
   });
   app.post("/api/artist-folders", async (request) => {

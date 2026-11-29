@@ -6,6 +6,7 @@ try {
   const data = await response.json();
   if (
     !response.ok ||
+    response.headers.get("x-harbor-dev-server") !== "1" ||
     !data.csrf ||
     !Array.isArray(data.capabilities?.writableFormats)
   )

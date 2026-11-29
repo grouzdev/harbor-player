@@ -24,6 +24,7 @@ import {
   Bookmark as BookmarkIcon,
   CircleUserRound,
   ChevronRight,
+  Clock,
   Clock3,
   Combine,
   Copy,
@@ -56,6 +57,7 @@ import {
   type Album,
   type AlbumPage,
   type ArtistPage,
+  type ArtistSort,
   type FolderMoveRoot,
   type BookmarkKind,
   type Capabilities,
@@ -346,7 +348,7 @@ const panelDefinitions = [
     label: "Исполнители",
     Icon: CircleUserRound,
     weightIndex: 2,
-    minimumWidth: 110,
+    minimumWidth: 200,
     group: "facets",
   },
   {
@@ -580,6 +582,7 @@ export function App() {
     setSearch,
     preservePanelPositions,
     releasePanelPosition,
+    discardArtistPosition,
     isSearching,
     searchPending,
     filterBySelection,
@@ -721,6 +724,7 @@ export function App() {
     return () => cancelAnimationFrame(frame);
   }, [workspaceMode]);
   const [coverSearch, setCoverSearch] = useState("");
+  const [artistSort, setArtistSort] = useState<ArtistSort>("alphabetical");
   const filterKey = `${navigationEpoch}:${JSON.stringify(filter)}`;
   const {
     filterKeyRef,
@@ -729,6 +733,7 @@ export function App() {
     albumScrollTarget,
     trackScrollTarget,
     requestArtistScroll,
+    clearArtistScroll,
     requestGenreScroll,
     requestAlbumScroll,
     requestTrackScroll,
@@ -2279,11 +2284,18 @@ export function App() {
     genres.isFetching,
     releaseGenrePosition,
   );
+  const changeArtistSort = (byDate: boolean) => {
+    discardArtistPosition();
+    clearArtistScroll();
+    setArtistSort(byDate ? "recent" : "alphabetical");
+  };
   const artists = useInfiniteQuery({
-    queryKey: ["artists", artistFilter],
+    queryKey: ["artists", artistFilter, artistSort],
     initialPageParam: 0,
     queryFn: ({ pageParam }) =>
-      api<ArtistPage>(catalogUrl("artists", artistFilter, pageParam)),
+      api<ArtistPage>(
+        `${catalogUrl("artists", artistFilter, pageParam)}&sort=${artistSort}`,
+      ),
     getNextPageParam: (last) =>
       last.offset + last.items.length < last.total
         ? last.offset + last.items.length
@@ -2294,6 +2306,11 @@ export function App() {
     () => artists.data?.pages.flatMap((p) => p.items) || [],
     [artists.data],
   );
+  // `null` means unknown date; an absent field means an older API ignored sort.
+  const artistDateSortUnsupported =
+    artistSort === "recent" &&
+    artistItems.length > 0 &&
+    artistItems[0].latestAlbumAddedAt === undefined;
   const currentPlayerTrack = player.queue?.track;
   const currentPlayerArtists = useMemo(() => {
     if (!currentPlayerTrack) return new Set<string>();
@@ -3186,6 +3203,25 @@ export function App() {
         // Settings, the persistent player and update actions all use native Tab.
         if ((settingsOpen || pulseMode) && event.key === "Tab")
           event.stopPropagation();
+        // The catalog's Tab cycle is reserved for text entry.
+        if (
+          event.code === "KeyA" &&
+          event.altKey &&
+          !event.shiftKey &&
+          !event.ctrlKey &&
+          !event.metaKey &&
+          !event.defaultPrevented &&
+          !event.nativeEvent.isComposing &&
+          workspaceMode === "panels" &&
+          panelVisibility.artists &&
+          !modal &&
+          !contextMenu &&
+          !ratingDialog &&
+          !(event.target instanceof Element && event.target.closest("dialog"))
+        ) {
+          event.preventDefault();
+          if (!event.repeat) changeArtistSort(artistSort !== "recent");
+        }
         if (
           pulseMode &&
           !settingsOpen &&
@@ -3535,6 +3571,29 @@ export function App() {
                 <CircleUserRound size={19} />
               </button>
               <h2>Исполнители</h2>
+              <IconToggle
+                checked={artistSort === "recent"}
+                onCheckedChange={changeArtistSort}
+                label="Сортировка исполнителей по дате добавления последнего альбома"
+                offLabel="Сейчас по алфавиту. Переключить на сортировку по дате добавления"
+                onLabel="Переключить на сортировку по алфавиту"
+                keyboardShortcut="Alt+A"
+                icons={[
+                  <svg
+                    width="21"
+                    height="21"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d="M5 19 12 5l7 14M8 14h8" />
+                  </svg>,
+                  <Clock size={21} />,
+                ]}
+              />
               <PanelSelectionIndicator
                 total={artists.data?.pages[0]?.total || 0}
                 selected={filter.artists.length}
@@ -3547,6 +3606,8 @@ export function App() {
               />
             </div>
             <ArtistList
+              key={artistSort}
+              sort={artistDateSortUnsupported ? "alphabetical" : artistSort}
               items={artistItems}
               total={artists.data?.pages[0]?.total || 0}
               averageGroupSize={artists.data?.pages[0]?.averageGroupSize}

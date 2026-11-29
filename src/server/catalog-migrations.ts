@@ -1,7 +1,7 @@
 import type Database from "better-sqlite3";
 import { migratePulse } from "./pulse-migration.js";
 
-export const catalogSchemaVersion = 15;
+export const catalogSchemaVersion = 17;
 
 export function runCatalogMigrations(db: Database.Database): void {
   db.exec(`
@@ -254,6 +254,41 @@ export function runCatalogMigrations(db: Database.Database): void {
         text TEXT NOT NULL
       )`);
       db.pragma("user_version = 15");
+    })();
+  if (version < 17)
+    db.transaction(() => {
+      const columns = new Set(
+        (db.pragma("table_info(tracks)") as { name: string }[]).map(
+          (column) => column.name,
+        ),
+      );
+      if (!columns.has("firstScanAt"))
+        db.exec("ALTER TABLE tracks ADD COLUMN firstScanAt TEXT");
+      if (!columns.has("firstFileCreatedAt"))
+        db.exec("ALTER TABLE tracks ADD COLUMN firstFileCreatedAt TEXT");
+      // Older catalogs only kept the last scan ID. If it was overwritten,
+      // look for a recent, completed scan of the same library in job history.
+      // Don't attribute older entries to an unrelated scan.
+      db.exec(`
+        WITH scans AS MATERIALIZED (
+          SELECT id,json_extract(payload,'$.label') label,
+                 json_extract(payload,'$.createdAt') createdAt,
+                 json_extract(payload,'$.status') status
+          FROM jobs WHERE json_valid(payload) AND json_extract(payload,'$.kind')='scan'
+        )
+        UPDATE tracks SET firstScanAt = (
+          SELECT CASE WHEN latest.createdAt<=tracks.firstIndexedAt
+                 THEN latest.createdAt ELSE (
+                   SELECT max(prior.createdAt) FROM scans prior
+                   WHERE prior.label=latest.label AND prior.status='done'
+                     AND prior.createdAt<=tracks.firstIndexedAt
+                     AND julianday(prior.createdAt)>=julianday(tracks.firstIndexedAt,'-1 hour')
+                 ) END
+          FROM scans latest WHERE latest.id=tracks.scanId
+        )
+        WHERE firstIndexedAt IS NOT NULL AND firstScanAt IS NULL AND scanId IS NOT NULL
+      `);
+      db.pragma("user_version = 17");
     })();
   db.exec(
     "CREATE INDEX IF NOT EXISTS tracks_first_indexed_at ON tracks(firstIndexedAt)",

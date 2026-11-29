@@ -15,6 +15,7 @@ export function useCatalogScrollTargets(filterKey: string) {
   filterKeyRef.current = filterKey;
   const [artistScrollTarget, setArtistScrollTarget] =
     useState<ArtistScrollTarget | null>(null);
+  const artistRequestId = useRef(0);
   const [genreScrollTarget, setGenreScrollTarget] =
     useState<GenreScrollTarget | null>(null);
   const [albumScrollTarget, setAlbumScrollTarget] =
@@ -23,13 +24,14 @@ export function useCatalogScrollTargets(filterKey: string) {
     useState<TrackScrollTarget | null>(null);
   const requestArtistScroll = useCallback(
     (artist: string, targetFilterKey = filterKeyRef.current) =>
-      setArtistScrollTarget((current) => ({
+      setArtistScrollTarget({
         artist,
-        requestId: (current?.requestId || 0) + 1,
+        requestId: ++artistRequestId.current,
         filterKey: targetFilterKey,
-      })),
+      }),
     [],
   );
+  const clearArtistScroll = useCallback(() => setArtistScrollTarget(null), []);
   const requestGenreScroll = useCallback(
     (genre: string, targetFilterKey = filterKeyRef.current) =>
       setGenreScrollTarget((current) => ({
@@ -64,6 +66,7 @@ export function useCatalogScrollTargets(filterKey: string) {
     albumScrollTarget,
     trackScrollTarget,
     requestArtistScroll,
+    clearArtistScroll,
     requestGenreScroll,
     requestAlbumScroll,
     requestTrackScroll,

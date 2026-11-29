@@ -107,7 +107,15 @@ export interface Page<T> {
   total: number;
   offset: number;
 }
-export interface ArtistPage extends Page<{ name: string; count: number }> {
+export const artistSortSchema = z.enum(["alphabetical", "recent"]);
+export type ArtistSort = z.infer<typeof artistSortSchema>;
+export interface ArtistFacet {
+  name: string;
+  count: number;
+  /** Newest matching album's original index date. Only returned in recent mode. */
+  latestAlbumAddedAt?: string | null;
+}
+export interface ArtistPage extends Page<ArtistFacet> {
   /** Average number of artists in each visible letter or # group. */
   averageGroupSize?: number;
 }

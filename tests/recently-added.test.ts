@@ -44,6 +44,168 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
+describe("artist sorting by album addition", () => {
+  it("recovers the first scan from recent library job history after a rescan", () => {
+    const library = catalog.addLibrary("Library", path.join(root, "music"));
+    catalog.upsert(track("one", "album", library.id), "rescan");
+    const firstScan = "2026-02-20T10:00:00.000Z";
+    const indexed = "2026-02-20T10:10:00.000Z";
+    const db = (catalog as unknown as { db: Database.Database }).db;
+    db.prepare("UPDATE tracks SET firstIndexedAt=?").run(indexed);
+    const insert = db.prepare("INSERT INTO jobs(id,payload) VALUES (?,?)");
+    for (const [id, label, createdAt] of [
+      ["initial", "Сканирование: Library", firstScan],
+      ["other-library", "Сканирование: Other", indexed],
+      ["rescan", "Сканирование: Library", "2026-02-21T10:00:00.000Z"],
+    ]) {
+      insert.run(
+        id,
+        JSON.stringify({ id, label, createdAt, kind: "scan", status: "done" }),
+      );
+    }
+    db.pragma("user_version = 16");
+    catalog.close();
+    catalog = new Catalog(root);
+    const migrated = (catalog as unknown as { db: Database.Database }).db;
+    expect(
+      migrated.prepare("SELECT firstScanAt,firstIndexedAt FROM tracks").get(),
+    ).toEqual({ firstScanAt: firstScan, firstIndexedAt: indexed });
+  });
+
+  it("uses file arrival within the first scan, but keeps later scans ahead", () => {
+    const library = catalog.addLibrary("Library", path.join(root, "music"));
+    const db = (catalog as unknown as { db: Database.Database }).db;
+    const time = (hours: number) => new Date(2026, 1, 20, hours).toISOString();
+    for (const [name, batch, indexed, created] of [
+      ["Amber", 13, 15, 9],
+      ["Zeta", 13, 14, 12],
+      ["Birch", 17, 18, 8],
+    ] as const) {
+      catalog.upsert(
+        {
+          ...track(name, name, library.id),
+          albumArtists: [name],
+        },
+        `scan-${batch}`,
+        time(batch),
+      );
+      db.prepare("UPDATE tracks SET firstIndexedAt=? WHERE id=?").run(
+        time(indexed),
+        name,
+      );
+      catalog.recordFirstFileCreation(name, time(created));
+    }
+    catalog.markTrackScanned("Zeta", "rescan", true);
+    catalog.recordFirstFileCreation("Zeta", time(7));
+    expect(
+      catalog
+        .artists(emptyFilter, 0, 3, "recent")
+        .items.map((item) => [item.name, item.latestAlbumAddedAt]),
+    ).toEqual([
+      ["Birch", time(18)],
+      ["Zeta", time(14)],
+      ["Amber", time(15)],
+    ]);
+  });
+
+  it("uses the newest matching album's original date before paginating", () => {
+    const library = catalog.addLibrary("Library", path.join(root, "music"));
+    const db = (catalog as unknown as { db: Database.Database }).db;
+    const setDate = db.prepare("UPDATE tracks SET firstIndexedAt=? WHERE id=?");
+    const add = (
+      id: string,
+      name: string,
+      album: string,
+      date: string | null,
+      matchesSearch = false,
+    ) => {
+      catalog.upsert({
+        ...track(id, album, library.id),
+        title: matchesSearch ? `Single ${id}` : id,
+        artists: [name],
+        albumArtists: [name],
+      });
+      setDate.run(date && `${date}T00:00:00.000Z`, id);
+    };
+    add("amber-original", "Amber", "a1", "2026-01-10");
+    add("amber-bonus", "Amber", "a1", "2026-02-15", true);
+    add("amber-new-album", "Amber", "a2", "2026-02-01");
+    add("birch", "Birch", "b", "2026-01-20", true);
+    add("zeta", "Zeta", "z", "2026-01-20", true);
+    add("legacy-original", "A Legacy", "l", null);
+    add("legacy-bonus", "A Legacy", "l", "2026-02-20", true);
+
+    expect(catalog.artists(emptyFilter).items.map(({ name }) => name)).toEqual([
+      "A Legacy",
+      "Amber",
+      "Birch",
+      "Zeta",
+    ]);
+    expect(catalog.artists(emptyFilter, 0, 2, "recent")).toMatchObject({
+      items: [
+        {
+          name: "Amber",
+          count: 2,
+          latestAlbumAddedAt: "2026-02-01T00:00:00.000Z",
+        },
+        {
+          name: "Birch",
+          count: 1,
+          latestAlbumAddedAt: "2026-01-20T00:00:00.000Z",
+        },
+      ],
+      total: 4,
+      offset: 0,
+    });
+    expect(catalog.artists(emptyFilter, 2, 2, "recent").items).toEqual([
+      {
+        name: "Zeta",
+        count: 1,
+        latestAlbumAddedAt: "2026-01-20T00:00:00.000Z",
+      },
+      { name: "A Legacy", count: 1, latestAlbumAddedAt: null },
+    ]);
+    const filtered = catalog.artists(
+      { ...emptyFilter, search: "single" },
+      0,
+      200,
+      "recent",
+    );
+    expect(filtered.items).toEqual([
+      {
+        name: "Birch",
+        count: 1,
+        latestAlbumAddedAt: "2026-01-20T00:00:00.000Z",
+      },
+      {
+        name: "Zeta",
+        count: 1,
+        latestAlbumAddedAt: "2026-01-20T00:00:00.000Z",
+      },
+      {
+        name: "Amber",
+        count: 1,
+        latestAlbumAddedAt: "2026-01-10T00:00:00.000Z",
+      },
+      { name: "A Legacy", count: 1, latestAlbumAddedAt: null },
+    ]);
+    expect(filtered.averageGroupSize).toBeUndefined();
+
+    add("zeta-new-album", "Zeta", "z2", "2026-02-25");
+    expect(catalog.artists(emptyFilter, 0, 1, "recent").items).toEqual([
+      {
+        name: "Zeta",
+        count: 2,
+        latestAlbumAddedAt: "2026-02-25T00:00:00.000Z",
+      },
+    ]);
+    expect(
+      catalog.artists({ ...emptyFilter, search: "single" }, 0, 1, "recent")
+        .items[0]?.name,
+    ).toBe("Birch");
+  });
+});
+
 describe("recently added catalog filter", () => {
   it("migrates a v7 catalog without inventing dates for existing tracks", async () => {
     catalog.close();

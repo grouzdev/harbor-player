@@ -14,6 +14,8 @@ import {
 } from "lucide-react";
 import type {
   Album,
+  ArtistFacet,
+  ArtistSort,
   BookmarkKind,
   FacetRelevance,
   Track,
@@ -25,8 +27,8 @@ import {
   isMissingArtistName,
   shouldGroupAlbums,
   shouldGroupArtists,
-  startsNewArtistGroup,
 } from "../shared/artist-grouping";
+import { artistDateGroup, localCalendarDay } from "./artist-date-group";
 import { count, duration } from "./api";
 import { BookmarkToggle, type BookmarkChange } from "./BookmarkToggle";
 import { ListTile } from "./ListTile";
@@ -126,6 +128,7 @@ function trackCountLabel(trackCount: number) {
 export function ArtistList({
   items,
   total,
+  sort,
   averageGroupSize,
   selected,
   loading,
@@ -144,8 +147,9 @@ export function ArtistList({
   scrollTarget,
   playlistDragEnabled = false,
 }: {
-  items: { name: string; count: number }[];
+  items: ArtistFacet[];
   total: number;
+  sort: ArtistSort;
   averageGroupSize?: number;
   selected: string[];
   loading: boolean;
@@ -172,31 +176,35 @@ export function ArtistList({
   } | null;
 }) {
   const ref = useRef<HTMLDivElement>(null);
-  const groupByLetters = shouldGroupArtists(total, averageGroupSize || 0);
+  const byDate = sort === "recent";
+  const today = byDate ? localCalendarDay(new Date()) : 0;
+  const groupByLetters =
+    !byDate && shouldGroupArtists(total, averageGroupSize || 0);
   const rows = useMemo(() => {
     const result: (
       | { type: "group"; key: string; label: string; compact: boolean }
       | { type: "artist"; item: (typeof items)[number] }
     )[] = [];
-    let hasGroup = false;
+    let previousGroup: string | undefined;
     for (const [index, item] of items.entries()) {
-      if (
-        groupByLetters &&
-        !isMissingArtistName(item.name) &&
-        (index === 0 || startsNewArtistGroup(item.name, items[index - 1]?.name))
-      ) {
+      const label = byDate
+        ? artistDateGroup(item.latestAlbumAddedAt, today)
+        : groupByLetters && !isMissingArtistName(item.name)
+          ? artistGroupKey(item.name) || "#"
+          : undefined;
+      if (label !== undefined && label !== previousGroup) {
         result.push({
           type: "group",
-          key: `group:${index}:${artistGroupKey(item.name) || "#"}`,
-          label: artistGroupKey(item.name) || "#",
-          compact: !hasGroup,
+          key: `group:${index}:${label}`,
+          label,
+          compact: previousGroup === undefined,
         });
-        hasGroup = true;
+        previousGroup = label;
       }
       result.push({ type: "artist", item });
     }
     return result;
-  }, [groupByLetters, items]);
+  }, [byDate, groupByLetters, items, today]);
   const selection = usePanelSelection({
     scrollRef: ref,
     selectedKeys: selected,
@@ -274,7 +282,7 @@ export function ArtistList({
                 key={entry.key}
                 className={`artist-group-label ${
                   entry.compact ? "artist-group-label-compact" : ""
-                }`}
+                }${byDate ? " artist-group-label--date" : ""}`}
                 aria-hidden="true"
                 style={{
                   position: "absolute",

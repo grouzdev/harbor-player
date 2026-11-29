@@ -28,6 +28,86 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 describe("HTTP boundary", () => {
+  it("sorts artists by time even within the same day and defaults to alphabetical", async () => {
+    const library = context.service.catalog.addLibrary("Library", root);
+    try {
+      for (const [name, date] of [
+        ["Amber", "2026-01-02T09:00:00.000Z"],
+        ["Zebra", "2026-01-02T18:00:00.000Z"],
+      ]) {
+        vi.setSystemTime(new Date(date));
+        context.service.catalog.upsert({
+          id: name,
+          libraryId: library.id,
+          relativePath: `${name}.flac`,
+          title: name,
+          artists: [name],
+          albumTitle: name,
+          albumArtists: [name],
+          albumKey: name,
+          genres: [],
+          year: null,
+          trackNumber: 1,
+          discNumber: 1,
+          duration: 1,
+          format: "flac",
+          size: 1,
+          mtimeMs: 1,
+          coverId: null,
+          available: true,
+        });
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+    const session = await context.app.inject({
+      url: "/api/session",
+      headers: { host: "127.0.0.1:4317" },
+    });
+    const get = (query = "") =>
+      context.app.inject({
+        url: `/api/artists${query}`,
+        headers: {
+          host: "127.0.0.1:4317",
+          cookie: String(session.headers["set-cookie"]).split(";")[0],
+        },
+      });
+    const alphabetical = await get();
+    expect(alphabetical.statusCode).toBe(200);
+    expect(alphabetical.json().items).toEqual([
+      { name: "Amber", count: 1 },
+      { name: "Zebra", count: 1 },
+    ]);
+    expect(alphabetical.json()).toEqual(
+      (await get("?sort=alphabetical")).json(),
+    );
+    const recent = await get("?sort=recent&limit=1");
+    expect(recent.statusCode).toBe(200);
+    expect(recent.json()).toEqual({
+      items: [
+        {
+          name: "Zebra",
+          count: 1,
+          latestAlbumAddedAt: "2026-01-02T18:00:00.000Z",
+        },
+      ],
+      offset: 0,
+      total: 2,
+    });
+    expect((await get("?sort=recent&limit=1&offset=1")).json()).toEqual({
+      items: [
+        {
+          name: "Amber",
+          count: 1,
+          latestAlbumAddedAt: "2026-01-02T09:00:00.000Z",
+        },
+      ],
+      offset: 1,
+      total: 2,
+    });
+    expect((await get("?sort=invalid")).statusCode).toBe(400);
+  });
+
   it("validates the read-only encoding analysis selection and response contract", async () => {
     const session = await context.app.inject({
       url: "/api/session",

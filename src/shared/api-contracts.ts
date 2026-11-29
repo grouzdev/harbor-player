@@ -120,7 +120,11 @@ const facetSchema = z.object({
   count: z.number().int().nonnegative(),
 });
 const artistPageSchema: z.ZodType<ArtistPage> = z.object({
-  items: z.array(facetSchema),
+  items: z.array(
+    facetSchema.extend({
+      latestAlbumAddedAt: z.iso.datetime().nullable().optional(),
+    }),
+  ),
   total: z.number(),
   offset: z.number(),
   averageGroupSize: z.number().nonnegative().optional(),

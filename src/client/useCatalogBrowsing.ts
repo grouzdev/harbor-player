@@ -573,6 +573,14 @@ export function useCatalogBrowsing(ready = true, visible = true) {
       null;
   }, []);
 
+  const discardArtistPosition = useCallback(() => {
+    releasePanelPosition("artists");
+    if (snapshot.current)
+      snapshot.current.positions = snapshot.current.positions.filter(
+        (position) => position.id !== "artists",
+      );
+  }, [releasePanelPosition]);
+
   return {
     filter,
     savedFilter,
@@ -582,6 +590,7 @@ export function useCatalogBrowsing(ready = true, visible = true) {
     setSearch,
     preservePanelPositions,
     releasePanelPosition,
+    discardArtistPosition,
     isSearching,
     searchPending,
     filterBySelection,

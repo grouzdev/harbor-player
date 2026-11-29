@@ -39,6 +39,7 @@ export class LibraryScanner {
     const library = this.catalog.library(libraryId);
     if (!library.available) throw new Error("Папка библиотеки недоступна");
     const scanId = job.id;
+    const scanStartedAt = new Date().toISOString();
     const changedTrackIds = new Set<string>();
     const directories = [library.path];
     let traversalComplete = true;
@@ -48,6 +49,13 @@ export class LibraryScanner {
       const old = this.catalog.scannedTrack(libraryId, relative);
       try {
         const info = await stat(file);
+        const recordCreation = (id: string) => {
+          if (info.birthtimeMs > 0 && (!old || old.needsFirstFileCreation))
+            this.catalog.recordFirstFileCreation(
+              id,
+              info.birthtime.toISOString(),
+            );
+        };
         if (
           !force &&
           old &&
@@ -56,6 +64,7 @@ export class LibraryScanner {
           old.missingTagFields !== null
         ) {
           this.catalog.markTrackScanned(old.id, scanId, true);
+          recordCreation(old.id);
           if (!old.available) changedTrackIds.add(old.id);
         } else {
           const args = {
@@ -94,7 +103,8 @@ export class LibraryScanner {
                   track[field] ?? null,
                 ),
             );
-          this.catalog.upsert(track, scanId);
+          this.catalog.upsert(track, scanId, scanStartedAt);
+          recordCreation(track.id);
           if (changed) changedTrackIds.add(track.id);
         }
       } catch (error) {

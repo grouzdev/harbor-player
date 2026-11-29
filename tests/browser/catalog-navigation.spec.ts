@@ -5,6 +5,7 @@ import {
   type CatalogFilter,
   type Track,
 } from "../../src/shared/contracts";
+import { artistGroupStats } from "../../src/shared/artist-grouping";
 
 // A paginated catalog with enough rows to exercise virtualized navigation and
 // restoration. Other app services (session, settings) use the real test server.
@@ -257,18 +258,35 @@ async function catalog(
           );
         body = expanded;
       }
-    } else if (endpoint === "artists")
-      body = paginated(
-        [...new Set(rows.flatMap((track) => track.albumArtists))]
-          .sort((a, b) => (sortFacets ? a.localeCompare(b) : 0))
-          .map((name) => ({
+    } else if (endpoint === "artists") {
+      const names = [...new Set(rows.flatMap((track) => track.albumArtists))];
+      if (sortFacets) names.sort((a, b) => a.localeCompare(b));
+      const recent = url.searchParams.get("sort") === "recent";
+      if (recent) names.reverse(); // A different order from the default fixture.
+      const dates = recent
+        ? [0, 0, 1, 2, 30, 31].map((age, index) => {
+            const date = new Date();
+            date.setHours(index === 0 ? 18 : 9, 0, 0, 0);
+            date.setDate(date.getDate() - age);
+            return date.toISOString();
+          })
+        : [];
+      body = {
+        ...paginated(
+          names.map((name, index) => ({
             name,
             count:
               rows.filter((track) => track.albumArtists.includes(name)).length /
               3,
+            latestAlbumAddedAt: recent ? (dates[index] ?? null) : undefined,
           })),
-      );
-    else if (endpoint === "albums")
+        ),
+        averageGroupSize:
+          sortFacets && !recent
+            ? artistGroupStats(names).averageSize
+            : undefined,
+      };
+    } else if (endpoint === "albums")
       body = paginated(
         [
           ...new Map(
@@ -429,6 +447,119 @@ async function filterArtist(page: Page, name: string) {
 }
 const count = (page: Page, panel: string) =>
   page.locator(`.${panel}-panel .panel-heading .panel-count`);
+
+test("artist sort toggles order without losing selection in a narrow panel", async ({
+  page,
+}) => {
+  await catalog(page, { extraRockArtists: 30, sortFacets: true });
+  const panel = page.locator(".artists-panel");
+  const surface = panel.locator(".artist-scroll");
+  const sort = panel.getByRole("button", {
+    name: "Сортировка исполнителей по дате добавления последнего альбома",
+  });
+  const firstArtist = panel.locator(".artist-row").first();
+  const thumb = sort.locator(".icon-toggle-thumb");
+  await expect(sort).toHaveAttribute("aria-pressed", "false");
+  await expect(firstArtist).toHaveAttribute("data-selection-key", "Bowie");
+  await expect(panel.locator(".artist-group-label").first()).toBeVisible();
+  const initialThumbX = (await thumb.boundingBox())!.x;
+
+  await artist(page, "Bowie").locator(".list-tile-main").click();
+  await expect(count(page, "artists")).toHaveText("1/34");
+  await surface.evaluate((node) => (node.scrollTop = 400));
+  await expect.poll(() => surface.evaluate((node) => node.scrollTop)).toBe(400);
+  await sort.click();
+  await expect(sort).toHaveAttribute("aria-pressed", "true");
+  await expect(firstArtist).toHaveAttribute("data-selection-key", "Zebra");
+  await expect(panel.locator(".artist-row").nth(1)).toHaveAttribute(
+    "data-selection-key",
+    "Rock artist 9",
+  );
+  await expect(panel.locator(".artist-group-label")).toHaveText([
+    "Сегодня",
+    "Вчера",
+    "2 дня назад",
+    "30 дней назад",
+    "Ранее",
+  ]);
+  await expect(count(page, "artists")).toHaveText("1/34");
+  expect(await surface.evaluate((node) => node.scrollTop)).toBe(0);
+  await expect
+    .poll(async () => (await thumb.boundingBox())!.x)
+    .toBeGreaterThan(initialThumbX);
+
+  const separator = page.getByRole("separator", {
+    name: "Ширина: Жанры — Исполнители",
+  });
+  const { x, y, width } = (await separator.boundingBox())!;
+  await page.mouse.move(x + width / 2, y + 20);
+  await page.mouse.down();
+  await page.mouse.move(x + 1000, y + 20, { steps: 10 });
+  await page.mouse.up();
+  await expect
+    .poll(async () => (await panel.boundingBox())?.width)
+    .toBeCloseTo(200, 0);
+  for (const control of [
+    sort,
+    count(page, "artists"),
+    panel.getByRole("button", { name: "Сбросить исполнителей" }),
+  ]) {
+    const panelBox = (await panel.boundingBox())!;
+    const box = (await control.boundingBox())!;
+    expect(box.x).toBeGreaterThanOrEqual(panelBox.x);
+    expect(box.x + box.width).toBeLessThanOrEqual(panelBox.x + panelBox.width);
+  }
+  const clock = (await sort
+    .locator(".icon-toggle-options > :last-child svg")
+    .boundingBox())!;
+  const thumbBox = (await thumb.boundingBox())!;
+  const toggleBox = (await sort.boundingBox())!;
+  const coverToggle = (await page.locator(".cover-mode-toggle").boundingBox())!;
+  expect(toggleBox.width).toBeGreaterThan(coverToggle.width);
+  expect(toggleBox.height).toBe(coverToggle.height);
+  expect(thumbBox.width).toBe(30);
+  expect(thumbBox.height).toBe(30);
+  expect(thumbBox.x + thumbBox.width / 2).toBeCloseTo(
+    clock.x + clock.width / 2,
+    0,
+  );
+  expect(thumbBox.y + thumbBox.height / 2).toBeCloseTo(
+    clock.y + clock.height / 2,
+    0,
+  );
+
+  await page.getByLabel("Поиск музыки").focus();
+  await page.keyboard.press("Alt+A");
+  await expect(sort).toHaveAttribute("aria-pressed", "false");
+  await expect(firstArtist).toHaveAttribute("data-selection-key", "Bowie");
+  await expect(panel.locator(".artist-group-label").first()).toBeVisible();
+  await expect(count(page, "artists")).toHaveText("1/34");
+});
+
+test("artist date sort does not label an old server response as earlier", async ({
+  page,
+}) => {
+  await catalog(page);
+  await page.route(
+    (url) => url.pathname === "/api/artists",
+    async (route) => {
+      const url = new URL(route.request().url());
+      url.searchParams.delete("sort");
+      await route.fallback({ url: url.toString() });
+    },
+  );
+  const panel = page.locator(".artists-panel");
+  await panel
+    .getByRole("button", {
+      name: "Сортировка исполнителей по дате добавления последнего альбома",
+    })
+    .click();
+  await expect(panel.locator(".artist-row").first()).toHaveAttribute(
+    "data-selection-key",
+    "Bowie",
+  );
+  await expect(panel.locator(".artist-group-label--date")).toHaveCount(0);
+});
 
 test("playlist drag snapshots only the source panel and keeps list order", async ({
   page,
