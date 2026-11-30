@@ -9,6 +9,7 @@ import {
   catalogSchemaVersion,
   runCatalogMigrations,
 } from "../dist/server/catalog-migrations.js";
+import { originalCatalogDigest } from "../scripts/pulse-migration-digest.mjs";
 
 // Provenance: actual parent of b309473 (first Pulse/v13 commit).
 // Export its server/shared sources with git show, compile with the installed TS,
@@ -21,35 +22,18 @@ import {
 const revision = "72403c6c820d0f81cf071db135105e00638f81f8";
 let root: string;
 let fixture: string;
-let baseline: ReturnType<typeof snapshot>;
-let baselineSchema: unknown;
-const snapshot = (db: Database.Database) => {
-  const tables = db
-    .prepare(
-      "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'pulse_%' AND name NOT IN ('operation_history_hidden', 'track_lyrics') ORDER BY name",
-    )
-    .all() as { name: string }[];
-  return Object.fromEntries(
-    tables.map(({ name }) => [
-      name,
-      db.prepare(`SELECT * FROM "${name}" ORDER BY rowid`).all(),
-    ]),
-  );
-};
+let baseline: string;
 const check = (db: Database.Database, version: number) => {
   expect(db.pragma("user_version", { simple: true })).toBe(version);
   expect(db.pragma("integrity_check")).toEqual([{ integrity_check: "ok" }]);
   expect(db.pragma("foreign_key_check")).toEqual([]);
   if (version >= 15)
     expect(db.prepare("SELECT * FROM track_lyrics").all()).toEqual([]);
-  expect(snapshot(db)).toEqual(baseline);
-  expect(
-    db
-      .prepare(
-        "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE tbl_name NOT LIKE 'pulse_%' AND tbl_name NOT IN ('operation_history_hidden', 'track_lyrics') ORDER BY type,name",
-      )
-      .all(),
-  ).toEqual(baselineSchema);
+  if (version >= 17)
+    expect(
+      db.prepare("SELECT firstScanAt, firstFileCreatedAt FROM tracks").all(),
+    ).toEqual([{ firstScanAt: null, firstFileCreatedAt: null }]);
+  expect(originalCatalogDigest(db)).toBe(baseline);
 };
 
 beforeAll(() => {
@@ -130,12 +114,7 @@ c.close();
       .prepare("SELECT name FROM sqlite_master WHERE name LIKE 'pulse_%'")
       .all(),
   ).toEqual([]);
-  baseline = snapshot(db);
-  baselineSchema = db
-    .prepare(
-      "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE tbl_name NOT LIKE 'pulse_%' ORDER BY type,name",
-    )
-    .all();
+  baseline = originalCatalogDigest(db);
   check(db, 12);
   db.close(); // Closed old Catalog: WAL safely checkpointed, no live-file copy.
 }, 120000);
@@ -185,7 +164,7 @@ describe("real old-code v12 → current schema migration", () => {
     const before = new Database(path.join(fixture, "catalog.sqlite"), {
       readonly: true,
     });
-    const original = snapshot(before);
+    const original = originalCatalogDigest(before);
     before.close();
     const output = execFileSync(
       process.execPath,
@@ -195,7 +174,7 @@ describe("real old-code v12 → current schema migration", () => {
     expect(JSON.parse(output)).toMatchObject({
       migratedVersion: catalogSchemaVersion,
       originalOpenedReadOnly: true,
-      catalogRowsAndSchemaUnchanged: true,
+      originalCatalogRowsAndSchemaUnchanged: true,
       audioPlaybackChecked: false,
     });
     const after = new Database(path.join(fixture, "catalog.sqlite"), {
@@ -203,7 +182,7 @@ describe("real old-code v12 → current schema migration", () => {
     });
     try {
       expect(after.pragma("user_version", { simple: true })).toBe(12);
-      expect(snapshot(after)).toEqual(original);
+      expect(originalCatalogDigest(after)).toBe(original);
     } finally {
       after.close();
     }
