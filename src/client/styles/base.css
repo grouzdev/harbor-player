@@ -1398,7 +1398,8 @@ body.selection-dragging * {
   text-align: left;
 }
 .context-menu-item:hover,
-.context-menu-item:focus-visible {
+.context-menu-item:focus-visible,
+.context-menu-item[aria-expanded="true"] {
   background: #ffffff0d;
   color: #f3f7f3;
 }
@@ -1416,12 +1417,30 @@ body.selection-dragging * {
 }
 .context-menu-submenu {
   position: absolute;
-  left: calc(100% + 4px);
-  top: -5px;
+  z-index: 1;
+  width: max-content;
+  max-width: calc(100vw - 16px);
 }
-.context-menu-submenu-left {
-  left: auto;
-  right: calc(100% + 4px);
+.context-menu-submenu::before {
+  /* Bridge the visual gap without clipping it to the scrolling panel. */
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  right: 100%;
+  width: 4px;
+}
+.context-menu-submenu[data-side="left"]::before {
+  right: auto;
+  left: 100%;
+}
+.context-menu-submenu-panel {
+  position: relative;
+  min-width: min(210px, calc(100vw - 16px));
+  max-height: calc(100dvh - 16px);
+  overflow: auto;
+}
+.context-menu-submenu-panel .context-menu-item span {
+  overflow-wrap: anywhere;
 }
 .modal {
   background: transparent;

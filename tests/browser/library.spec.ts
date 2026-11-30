@@ -3,6 +3,7 @@ import { test, expect, type Page as PlaywrightPage } from "./fixtures";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { emptyFilter, type Album, type Page } from "../../src/shared/contracts";
+import type { Playlist } from "../../src/shared/playlists";
 
 const expectAppShellBounds = async (
   page: PlaywrightPage,
@@ -1202,7 +1203,7 @@ test("player prioritizes the current track while adapting progress", async ({
 test("library root can be added to any playlist", async ({ page }, info) => {
   const browser = info.project.name;
   const libraryName = `Root menu ${browser}`;
-  const playlistName = `Root playlist ${browser}`;
+  const playlistName = `Root playlist ${browser} run ${info.repeatEachIndex + 1}`;
   const source = path.resolve(
     ".test-data/browser",
     browser,
@@ -1238,33 +1239,80 @@ test("library root can be added to any playlist", async ({ page }, info) => {
     "rgb(185, 212, 183)",
   );
 
-  await page
-    .getByRole("button", { name: new RegExp(libraryName) })
-    .first()
-    .click({ button: "right" });
+  const libraryButton = page
+    .locator(".libraries-panel")
+    .getByRole("button", { name: new RegExp(`^${libraryName}`) });
+  await libraryButton.click({ button: "right" });
   const menu = page
     .getByRole("menu", { name: "Контекстное меню", exact: true })
     .first();
   const addToPlaylist = menu.getByRole("menuitem", {
     name: "Добавить в плейлист",
   });
+  const createNew = menu.getByRole("menuitem", {
+    name: "Создать новый",
+    exact: true,
+  });
+  const playlistItem = menu.getByRole("menuitem", { name: playlistName });
   await expect(addToPlaylist).toBeVisible();
   await addToPlaylist.hover();
-  await expect(
-    page.getByRole("menuitem", { name: playlistName }),
-  ).toBeVisible();
-  await expect(
-    page.getByRole("menuitem", { name: "Создать новый", exact: true }),
-  ).toBeVisible();
+  await expect(playlistItem).toBeVisible();
+  await expect(createNew).not.toBeFocused();
+  const triggerBox = (await addToPlaylist.boundingBox())!;
+  const submenu = menu.getByRole("menu");
+  const submenuBox = (await submenu.boundingBox())!;
+  const sibling = menu.getByRole("menuitem", { name: "Открыть в проводнике" });
+  const siblingBox = (await sibling.boundingBox())!;
+  const siblingY = siblingBox.y + siblingBox.height / 2;
+  const triggerRight = triggerBox.x + triggerBox.width;
+  expect(submenuBox.x).toBeGreaterThan(triggerRight);
+
+  // Take the diagonal through the next root item, then cross the gap slowly
+  // enough to hit it instead of jumping straight into a submenu item.
+  await page.mouse.move(triggerRight - 5, siblingY, { steps: 3 });
+  await page.mouse.move((triggerRight + submenuBox.x) / 2, siblingY);
+  await expect(menu.locator(".context-menu-submenu:hover")).toHaveCount(1);
+  await page.mouse.move(submenuBox.x + 12, siblingY);
+  await expect(addToPlaylist).toHaveAttribute("aria-expanded", "true");
+  await expect(addToPlaylist).toHaveCSS(
+    "background-color",
+    "rgba(255, 255, 255, 0.05)",
+  );
+
+  // A deliberate move to another row closes the branch without dismissing the
+  // whole menu. Keyboard entry and exit must then work without pointer motion.
+  await page.mouse.move(siblingBox.x + 20, siblingY);
+  await expect(submenu).toHaveCount(0);
+  await expect(addToPlaylist).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  await expect(addToPlaylist).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(sibling).toBeFocused();
+  await page.keyboard.press("ArrowUp");
+  await expect(addToPlaylist).toBeFocused();
+  await page.keyboard.press("ArrowRight");
+  await expect(createNew).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(submenu.getByRole("menuitem").nth(1)).toBeFocused();
+  await page.keyboard.press("ArrowLeft");
+  await expect(addToPlaylist).toBeFocused();
+  await expect(submenu).toHaveCount(0);
+  await page.keyboard.press("Enter");
+  await expect(createNew).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(addToPlaylist).toBeFocused();
+  await expect(submenu).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+
+  await libraryButton.click({ button: "right" });
+  await addToPlaylist.hover();
   // A parent render must not reinitialize the open submenu just because the
   // caller supplies a new onClose callback. Change real player state while the
   // pointer stays over the menu, without dispatching a click outside it.
   const volume = page.getByRole("slider", { name: "Громкость", exact: true });
   const previousVolume = await volume.inputValue();
   const nextVolume = previousVolume === "0.3" ? "0.4" : "0.3";
-  const openItem = await page
-    .getByRole("menuitem", { name: playlistName })
-    .elementHandle();
+  const openItem = await playlistItem.elementHandle();
   expect(openItem).not.toBeNull();
   await volume.fill(nextVolume);
   await expect(volume).toHaveValue(nextVolume);
@@ -1281,12 +1329,68 @@ test("library root can be added to any playlist", async ({ page }, info) => {
       return item.isConnected;
     }),
   ).toBe(true);
-  await expect(
-    page.getByRole("menuitem", { name: playlistName }),
-  ).toBeVisible();
-  await page.getByRole("menuitem", { name: playlistName }).click();
+  await expect(playlistItem).toBeVisible();
+  await playlistItem.click();
   await expect(page.getByText("Добавлено в плейлист")).toBeVisible();
   await volume.fill(previousVolume);
+
+  await test.step("a long submenu at the bottom right opens left and scrolls", async () => {
+    const extraPlaylists: Playlist[] = Array.from({ length: 40 }, (_, i) => ({
+      id: `submenu-overflow-${i}`,
+      name: `Submenu overflow ${i + 1}`,
+      createdAt: "",
+      updatedAt: "",
+      entryCount: 0,
+      trackCount: 0,
+      unavailableCount: 0,
+    }));
+    await page.route("**/api/playlists", (route) =>
+      route.fulfill({ json: extraPlaylists }),
+    );
+    await page.reload();
+    await expect(
+      page.getByRole("button", {
+        name: `${extraPlaylists[0].name} 0`,
+        exact: true,
+      }),
+    ).toBeVisible();
+
+    const viewport = page.viewportSize()!;
+    await libraryButton.evaluate((button, { width, height }) => {
+      button.dispatchEvent(
+        new MouseEvent("contextmenu", {
+          bubbles: true,
+          cancelable: true,
+          clientX: width - 1,
+          clientY: height - 1,
+          button: 2,
+        }),
+      );
+    }, viewport);
+    await addToPlaylist.hover();
+    const leftTriggerBox = (await addToPlaylist.boundingBox())!;
+    const leftSubmenuBox = (await submenu.boundingBox())!;
+    const submenuRight = leftSubmenuBox.x + leftSubmenuBox.width;
+    expect(submenuRight).toBeLessThan(leftTriggerBox.x);
+    expect(leftSubmenuBox.y + leftSubmenuBox.height).toBeLessThanOrEqual(
+      viewport.height - 8,
+    );
+    const triggerY = leftTriggerBox.y + leftTriggerBox.height / 2;
+    await page.mouse.move((leftTriggerBox.x + submenuRight) / 2, triggerY);
+    await expect(menu.locator(".context-menu-submenu:hover")).toHaveCount(1);
+    await page.mouse.move(submenuRight - 24, triggerY);
+    await expect(addToPlaylist).toHaveAttribute("aria-expanded", "true");
+
+    const lastItem = submenu.getByRole("menuitem", {
+      name: extraPlaylists.at(-1)!.name,
+      exact: true,
+    });
+    await expect(lastItem).not.toBeInViewport();
+    await page.mouse.wheel(0, 2000);
+    await expect(lastItem).toBeInViewport();
+    await page.mouse.click(1, 1);
+    await expect(menu).toHaveCount(0);
+  });
 
   const libraryTile = page
     .locator(".libraries-panel .library-container")
