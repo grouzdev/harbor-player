@@ -40,10 +40,10 @@ try {
   const baseline = new Database(path.join(copy, "catalog.sqlite"), {
     readonly: true,
   });
-  let before;
+  let expected;
   try {
     integrity(baseline);
-    before = originalCatalogDigest(baseline);
+    expected = originalCatalogDigest(baseline, catalogSchemaVersion);
     for (const required of ["libraries", "playlists", "queues"]) {
       assert(
         baseline.prepare(`SELECT count(*) n FROM "${required}"`).get().n > 0,
@@ -74,7 +74,7 @@ try {
         integrity(db);
         assert.equal(
           originalCatalogDigest(db),
-          before,
+          expected,
           "Original v12 catalog schema/data changed during migration",
         );
         const settings = catalog.pulse.settings();

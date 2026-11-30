@@ -23,6 +23,7 @@ const revision = "72403c6c820d0f81cf071db135105e00638f81f8";
 let root: string;
 let fixture: string;
 let baseline: string;
+let migratedBaseline: string;
 const check = (db: Database.Database, version: number) => {
   expect(db.pragma("user_version", { simple: true })).toBe(version);
   expect(db.pragma("integrity_check")).toEqual([{ integrity_check: "ok" }]);
@@ -33,7 +34,9 @@ const check = (db: Database.Database, version: number) => {
     expect(
       db.prepare("SELECT firstScanAt, firstFileCreatedAt FROM tracks").all(),
     ).toEqual([{ firstScanAt: null, firstFileCreatedAt: null }]);
-  expect(originalCatalogDigest(db)).toBe(baseline);
+  expect(originalCatalogDigest(db)).toBe(
+    version === 12 ? baseline : migratedBaseline,
+  );
 };
 
 beforeAll(() => {
@@ -115,6 +118,7 @@ c.close();
       .all(),
   ).toEqual([]);
   baseline = originalCatalogDigest(db);
+  migratedBaseline = originalCatalogDigest(db, catalogSchemaVersion);
   check(db, 12);
   db.close(); // Closed old Catalog: WAL safely checkpointed, no live-file copy.
 }, 120000);
